@@ -36,7 +36,7 @@
 | 409 | `PHOTO_WINDOW_CLOSED` | T 이전 또는 T+30 이상 |
 | 409 | `PROMISE_NOT_ACTIVE` | 취소·종료 약속 |
 | 409 | `PHOTO_REQUEST_KEY_REUSED` | 같은 요청 키에 다른 내용 |
-| 409 | `PHOTO_EVALUATION_IN_PROGRESS` | 동시 Evaluating attempt 존재 |
+| 409 | `PHOTO_EVALUATION_IN_PROGRESS` | 동시 Evaluating attempt 존재, 또는 같은 요청 키의 업로드가 아직 진행 중(DEV-20261130-01) |
 
 ## 검증 범위
 

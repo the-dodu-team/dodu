@@ -38,6 +38,9 @@ public class PhotoRetentionWorker {
                 select id, storage_key
                   from photo_asset
                  where delete_due_at <= ? and deleted_at is null
+                   -- 업로드 중인 사진은 아직 저장소에 없을 수 있어, 업로드가 끝나거나 정리된 뒤에 지운다.
+                   and not exists (select 1 from auth_attempt a
+                                    where a.photo_asset_id = photo_asset.id and a.upload_lease_until is not null)
                  order by delete_due_at
                  for update skip locked
                  limit 50
