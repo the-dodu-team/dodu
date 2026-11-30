@@ -303,6 +303,40 @@ class PhotoUploadReservationIntegrationTests {
         assertEquals(1, attempts(session));
     }
 
+    // 판정 저장은 attempt → 약속 순서로 잠근다. 정리가 반대로 잠그면 교착으로 판정 결과가 롤백될 수 있다.
+    @Test
+    void abandonDoesNotDeadlockWithEvaluationSavingTheSameAttempt() throws Exception {
+        Session session = session(Duration.ofMinutes(5));
+        assertEquals(200, submit(session, UUID.randomUUID()).getStatus());
+        assertTrue(waitUntilCompleted(session));
+        UUID attemptId = jdbc.queryForObject("select id from auth_attempt where promise_id = ?", UUID.class, session.promiseId());
+        UUID assetId = jdbc.queryForObject("select photo_asset_id from auth_attempt where id = ?", UUID.class, attemptId);
+
+        CompletableFuture<Void> abandon = new TransactionTemplate(transactionManager).execute(status -> {
+            jdbc.update("update auth_attempt set decided_at = now() where id = ?", attemptId);
+            CompletableFuture<Void> running = CompletableFuture.runAsync(() ->
+                    uploads.abandon(attemptId, session.promiseId(), assetId, writer.lastKey, Instant.now()), task -> new Thread(task).start());
+            awaitLockWait();
+            jdbc.update("update promise set updated_at = now() where id = ?", session.promiseId());
+            return running;
+        });
+
+        abandon.get(10, TimeUnit.SECONDS);
+        assertEquals(1, attempts(session));
+    }
+
+    private void awaitLockWait() {
+        boolean waiting = false;
+        for (int i = 0; i < 60 && !waiting; i++) {
+            try { Thread.sleep(50); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            waiting = jdbc.queryForObject("""
+                    select exists(select 1 from pg_stat_activity
+                                   where datname = current_database() and wait_event_type = 'Lock')
+                    """, Boolean.class);
+        }
+        assertTrue(waiting, "must be waiting for a lock");
+    }
+
     /** 약속 행을 잠근 채 action이 그 잠금에서 기다리는 것을 확인하고, 마감이 지난 뒤 beforeCommit을 실행하고 푼다. */
     private <T> CompletableFuture<T> whileHoldingPromise(Session session, java.util.function.Supplier<CompletableFuture<T>> action,
                                                          Runnable beforeCommit) {

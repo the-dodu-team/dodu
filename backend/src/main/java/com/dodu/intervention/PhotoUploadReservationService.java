@@ -24,7 +24,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * <p>제출은 attempt를 Evaluating(업로드 중)으로 먼저 예약하고 커밋한 뒤 업로드한다. 마감 처리는 Evaluating이 있는 약속을
  * 닫지 않으므로, 마감 전에 접수한 사진은 업로드가 마감을 넘겨도 유효하다(D04).
  *
- * <p>잠금 순서는 마감 처리·철회와 같은 참가자 → 약속 → attempt다.
+ * <p>잠금 순서는 참가자 → attempt → 약속이다. 판정 저장(attempt → 약속)과 마감 처리·철회(참가자 → 약속)의 순서와 맞춘다.
  */
 @Service
 public class PhotoUploadReservationService {
@@ -56,13 +56,10 @@ public class PhotoUploadReservationService {
      */
     public boolean confirm(UUID attemptId, UUID promiseId, PhotoObjectReader.PhotoObject uploaded, Instant now) {
         return Boolean.TRUE.equals(tx.execute(status -> {
-            if (!lockActivePromise(promiseId)) return false;
-            int confirmed = jdbc.update("""
-                    update auth_attempt set upload_lease_until = null
-                     where id = ? and promise_id = ? and processing_status = 'Evaluating'
-                       and upload_lease_until is not null
-                    """, attemptId, promiseId);
-            if (confirmed != 1) return false;
+            boolean participating = lockParticipant(promiseId);
+            if (!Boolean.TRUE.equals(lockUploading(attemptId))) return false;
+            if (!lockActivePromise(promiseId) || !participating) return false;
+            jdbc.update("update auth_attempt set upload_lease_until = null where id = ?", attemptId);
             enqueue(attemptId, promiseId, uploaded, now);
             return true;
         }));
@@ -89,16 +86,15 @@ public class PhotoUploadReservationService {
      */
     public void abandon(UUID attemptId, UUID promiseId, UUID assetId, String storageKey, Instant now) {
         Boolean assetKnown = tx.execute(status -> {
-            boolean active = lockActivePromise(promiseId);
+            boolean participating = lockParticipant(promiseId);
+            Boolean uploading = lockUploading(attemptId);
+            // 이미 판정 대상으로 확정된 사진은 약속을 잠그지 않고 끝낸다.
+            if (Boolean.FALSE.equals(uploading) && !closedAsUploadFailure(attemptId)) return true;
+            boolean active = lockActivePromise(promiseId) && participating;
             // 잠금을 기다리는 사이 마감을 넘길 수 있으므로 잠근 뒤의 시각으로 판단한다(PR #60 리뷰). 시계는 뒤로 가지 않게 한다.
             Instant lockedAt = clock.instant();
             Instant decidedAt = lockedAt.isAfter(now) ? lockedAt : now;
-            Boolean uploading = jdbc.query("""
-                    select upload_lease_until is not null and processing_status = 'Evaluating'
-                      from auth_attempt where id = ? for update
-                    """, (ResultSetExtractor<Boolean>) rs -> rs.next() ? rs.getBoolean(1) : null, attemptId);
             if (Boolean.TRUE.equals(uploading)) release(attemptId, promiseId, active, decidedAt);
-            else if (Boolean.FALSE.equals(uploading) && !closedAsUploadFailure(attemptId)) return true;
             return markForDeletion(assetId, decidedAt);
         });
         // 운영자 초기화 등으로 메타데이터가 사라지면 삭제 작업이 찾을 수 없으므로 여기서 지운다.
@@ -174,8 +170,8 @@ public class PhotoUploadReservationService {
                 """, due, assetId) == 1;
     }
 
-    /** 참가자를 먼저 잠근 뒤 약속을 잠그고, 아직 진행 중인 약속인지 알려 준다. */
-    private boolean lockActivePromise(UUID promiseId) {
+    /** 참가자를 잠그고 철회하지 않았는지 알려 준다. */
+    private boolean lockParticipant(UUID promiseId) {
         String participantStatus = jdbc.query("""
                 select part.lifecycle_status
                   from promise p
@@ -183,10 +179,22 @@ public class PhotoUploadReservationService {
                  where p.id = ?
                  for share of part
                 """, (ResultSetExtractor<String>) rs -> rs.next() ? rs.getString(1) : null, promiseId);
+        return participantStatus != null && !"Withdrawn".equals(participantStatus);
+    }
+
+    /** attempt를 잠그고 아직 업로드 중인 예약인지 알려 준다. 없으면 null. */
+    private Boolean lockUploading(UUID attemptId) {
+        return jdbc.query("""
+                select upload_lease_until is not null and processing_status = 'Evaluating'
+                  from auth_attempt where id = ? for update
+                """, (ResultSetExtractor<Boolean>) rs -> rs.next() ? rs.getBoolean(1) : null, attemptId);
+    }
+
+    /** 약속을 잠그고 아직 진행 중인 약속인지 알려 준다. */
+    private boolean lockActivePromise(UUID promiseId) {
         String promiseStatus = jdbc.query("select lifecycle_status from promise where id = ? for update",
                 (ResultSetExtractor<String>) rs -> rs.next() ? rs.getString(1) : null, promiseId);
-        return participantStatus != null && promiseStatus != null && !"Withdrawn".equals(participantStatus)
-                && !"Closed".equals(promiseStatus) && !"Cancelled".equals(promiseStatus);
+        return promiseStatus != null && !"Closed".equals(promiseStatus) && !"Cancelled".equals(promiseStatus);
     }
 
     private static Timestamp timestamp(Instant instant) { return Timestamp.from(instant); }
