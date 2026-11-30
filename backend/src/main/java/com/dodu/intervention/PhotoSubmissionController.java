@@ -145,11 +145,16 @@ public class PhotoSubmissionController {
         if ("Closed".equals(promise.lifecycleStatus()) || "Cancelled".equals(promise.lifecycleStatus())) {
             throw error(HttpStatus.CONFLICT, "PROMISE_NOT_ACTIVE");
         }
+        // 접수 시각으로 마감을 판단하므로, 잠금을 기다리는 사이 마감 처리가 먼저 닫은 약속에는 새 attempt를 만들지 않는다.
+        if ("AuthIncomplete".equals(promise.lifecycleStatus())) {
+            throw error(HttpStatus.CONFLICT, "PHOTO_WINDOW_CLOSED");
+        }
         if (promise.interventionEndsAt() == null || lifecycleGate.decide(now, promise.interventionEndsAt(), false)
                 != InterventionLifecycleGate.Decision.NEW_WORK_ALLOWED) {
             throw error(HttpStatus.CONFLICT, "INTERVENTION_CLOSED");
         }
-        if (windowPolicy.validateNewPhotoSubmission(promise.scheduledAt()) !=
+        // 이전: 여기서 시계를 다시 읽어, 잠금·연결을 기다리다 마감을 넘기면 마감 전에 접수한 사진도 거절했다(D04, PR #60 리뷰).
+        if (windowPolicy.validateNewPhotoSubmission(promise.scheduledAt(), now) !=
                 InterventionWindowPolicy.PhotoSubmissionDecision.ALLOWED) {
             throw error(HttpStatus.CONFLICT, "PHOTO_WINDOW_CLOSED");
         }
@@ -206,7 +211,8 @@ public class PhotoSubmissionController {
                                          upload_lease_until)
                 values (?, ?, ?, ?, ?, 'Evaluating', ?, ?, ?, ?)
                 """, attemptId, promiseId, clientRequestId, fingerprint, toolType, timestamp(now), timestamp(now), assetId,
-                uploadRequired ? timestamp(now.plus(PhotoUploadReservationService.UPLOAD_LEASE)) : null);
+                // 접수 시각이 아니라 예약을 쓰는 시각부터 센다(잠금을 오래 기다리면 시작부터 만료될 수 있다).
+                uploadRequired ? timestamp(clock.instant().plus(PhotoUploadReservationService.UPLOAD_LEASE)) : null);
         PhotoAttemptResponse response = new PhotoAttemptResponse(attemptId, promiseId, "Evaluating", now);
         if (uploadRequired) return new Reservation(response, assetId, storageKey);
         uploads.enqueue(attemptId, promiseId, null, now);

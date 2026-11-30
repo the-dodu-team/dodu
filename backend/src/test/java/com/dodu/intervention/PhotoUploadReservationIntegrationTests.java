@@ -36,6 +36,8 @@ import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.WebApplicationContext;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
@@ -61,6 +63,7 @@ class PhotoUploadReservationIntegrationTests {
     @Autowired private PhotoUploadReservationService uploads;
     @Autowired private PhotoRetentionWorker retention;
     @Autowired private PromiseLifecycleService lifecycle;
+    @Autowired private PlatformTransactionManager transactionManager;
     private MockMvc mockMvc;
 
     @BeforeEach
@@ -241,6 +244,88 @@ class PhotoUploadReservationIntegrationTests {
 
         assertEquals(1, attempts(session));
         assertEquals(due, jdbc.queryForObject("select delete_due_at from photo_asset where id = ?", Timestamp.class, assetId));
+    }
+
+    // PR #60 리뷰: 잠금을 기다리다 마감을 넘겨도 접수 시각으로 판단한다(D04).
+    @Test
+    void submissionReceivedBeforeDeadlineIsAcceptedEvenIfLockWaitCrossesIt() throws Exception {
+        Session session = session(WINDOW.minusSeconds(4));
+        var submission = whileHoldingPromise(session, () -> submitAsync(session, UUID.randomUUID()), () -> { });
+
+        assertEquals(200, submission.get(10, TimeUnit.SECONDS).getStatus());
+        assertTrue(waitUntilCompleted(session));
+    }
+
+    // 접수 시각으로만 판단하면, 잠금을 기다리는 사이 닫힌 약속에 새 attempt가 생길 수 있다.
+    @Test
+    void submissionDoesNotReserveOnPromiseClosedByDeadlineWhileWaiting() throws Exception {
+        Session session = session(WINDOW.minusSeconds(4));
+        var submission = whileHoldingPromise(session, () -> submitAsync(session, UUID.randomUUID()),
+                () -> jdbc.update("update promise set lifecycle_status = 'AuthIncomplete', final_outcome = 'AuthIncomplete' where id = ?",
+                        session.promiseId()));
+
+        MockHttpServletResponse response = submission.get(10, TimeUnit.SECONDS);
+        assertEquals(409, response.getStatus());
+        assertTrue(response.getContentAsString().contains("PHOTO_WINDOW_CLOSED"));
+        assertEquals(0, attempts(session));
+        assertEquals("AuthIncomplete", promiseStatus(session));
+        assertEquals(0, writer.calls);
+    }
+
+    @Test
+    void uploadLeaseStartsAfterLockWait() throws Exception {
+        Session session = session(WINDOW.minusSeconds(4));
+        writer.block(1);
+        var submission = whileHoldingPromise(session, () -> submitAsync(session, UUID.randomUUID()), () -> { });
+        assertTrue(writer.entered.await(5, TimeUnit.SECONDS));
+
+        double leaseSeconds = jdbc.queryForObject("""
+                select extract(epoch from upload_lease_until - request_received_at) from auth_attempt where promise_id = ?
+                """, Double.class, session.promiseId());
+        // 접수 뒤 잠금을 기다린 시간(2초 이상)이 업로드 제한 시간에서 빠지지 않는다.
+        assertTrue(leaseSeconds > PhotoUploadReservationService.UPLOAD_LEASE.toSeconds() + 2, "lease " + leaseSeconds);
+
+        writer.releaseAll();
+        assertEquals(200, submission.get(10, TimeUnit.SECONDS).getStatus());
+    }
+
+    @Test
+    void sweepDecidesByTimeAfterLockWait() throws Exception {
+        Session session = session(WINDOW.minusSeconds(4));
+        crashedUpload(session, Instant.now().minus(Duration.ofMinutes(3)));
+        var sweep = whileHoldingPromise(session,
+                () -> CompletableFuture.supplyAsync(() -> uploads.sweepExpired(Instant.now()), task -> new Thread(task).start()),
+                () -> { });
+
+        sweep.get(10, TimeUnit.SECONDS);
+        lifecycle.reconcile(session.participantId());
+        assertEquals("TechFailed", value("select final_outcome from promise where id = ?", session.promiseId()));
+        assertEquals(1, attempts(session));
+    }
+
+    /** 약속 행을 잠근 채 action이 그 잠금에서 기다리는 것을 확인하고, 마감이 지난 뒤 beforeCommit을 실행하고 푼다. */
+    private <T> CompletableFuture<T> whileHoldingPromise(Session session, java.util.function.Supplier<CompletableFuture<T>> action,
+                                                         Runnable beforeCommit) {
+        return new TransactionTemplate(transactionManager).execute(status -> {
+            jdbc.queryForObject("select id from promise where id = ? for update", UUID.class, session.promiseId());
+            CompletableFuture<T> running = action.get();
+            try {
+                boolean waiting = false;
+                for (int i = 0; i < 30 && !waiting; i++) {
+                    Thread.sleep(50);
+                    waiting = jdbc.queryForObject("""
+                            select exists(select 1 from pg_stat_activity
+                                           where datname = current_database() and wait_event_type = 'Lock')
+                            """, Boolean.class);
+                }
+                assertTrue(waiting, "action must be waiting for the promise lock before the deadline");
+                waitPastDeadline(session);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            beforeCommit.run();
+            return running;
+        });
     }
 
     private MockHttpServletResponse submit(Session session, UUID requestId) throws Exception {

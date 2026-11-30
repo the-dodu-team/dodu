@@ -90,13 +90,16 @@ public class PhotoUploadReservationService {
     public void abandon(UUID attemptId, UUID promiseId, UUID assetId, String storageKey, Instant now) {
         Boolean assetKnown = tx.execute(status -> {
             boolean active = lockActivePromise(promiseId);
+            // 잠금을 기다리는 사이 마감을 넘길 수 있으므로 잠근 뒤의 시각으로 판단한다(PR #60 리뷰). 시계는 뒤로 가지 않게 한다.
+            Instant lockedAt = clock.instant();
+            Instant decidedAt = lockedAt.isAfter(now) ? lockedAt : now;
             Boolean uploading = jdbc.query("""
                     select upload_lease_until is not null and processing_status = 'Evaluating'
                       from auth_attempt where id = ? for update
                     """, (ResultSetExtractor<Boolean>) rs -> rs.next() ? rs.getBoolean(1) : null, attemptId);
-            if (Boolean.TRUE.equals(uploading)) release(attemptId, promiseId, active, now);
+            if (Boolean.TRUE.equals(uploading)) release(attemptId, promiseId, active, decidedAt);
             else if (Boolean.FALSE.equals(uploading) && !closedAsUploadFailure(attemptId)) return true;
-            return markForDeletion(assetId, now);
+            return markForDeletion(assetId, decidedAt);
         });
         // 운영자 초기화 등으로 메타데이터가 사라지면 삭제 작업이 찾을 수 없으므로 여기서 지운다.
         if (Boolean.FALSE.equals(assetKnown) && writer != null && storageKey != null) {
