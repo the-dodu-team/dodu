@@ -13,11 +13,11 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -40,29 +40,36 @@ public class PhotoSubmissionController {
     private final InterventionLifecycleGate lifecycleGate = new InterventionLifecycleGate();
     private final ParticipantAuthService authService;
     private final PhotoObjectWriter photoObjectWriter;
-    private final ApplicationEventPublisher events;
+    private final PhotoUploadReservationService uploads;
+    private final TransactionTemplate tx;
     // 이전: (JdbcTemplate, ParticipantAuthService, ObjectProvider<PhotoObjectWriter>).
-    // 커밋 직후 판정을 시작하도록 이벤트 발행기를 함께 받는다.
+    // 그다음: ApplicationEventPublisher를 직접 받았다. 업로드 예약의 확정·정리와 판정 요청은 PhotoUploadReservationService가 맡는다.
     @Autowired
     public PhotoSubmissionController(JdbcTemplate jdbc, ParticipantAuthService authService,
                                      ObjectProvider<PhotoObjectWriter> photoObjectWriters,
-                                     ApplicationEventPublisher events) {
-        this(jdbc, authService, Clock.systemUTC(), photoObjectWriters.getIfAvailable(), events);
+                                     PhotoUploadReservationService uploads,
+                                     PlatformTransactionManager transactionManager) {
+        this(jdbc, authService, Clock.systemUTC(), photoObjectWriters.getIfAvailable(), uploads, transactionManager);
     }
 
     PhotoSubmissionController(JdbcTemplate jdbc, ParticipantAuthService authService, Clock clock,
-                              PhotoObjectWriter photoObjectWriter, ApplicationEventPublisher events) {
+                              PhotoObjectWriter photoObjectWriter, PhotoUploadReservationService uploads,
+                              PlatformTransactionManager transactionManager) {
         this.jdbc = jdbc;
         this.clock = clock;
         this.windowPolicy = new InterventionWindowPolicy(clock);
         this.authService = authService;
         this.photoObjectWriter = photoObjectWriter;
-        this.events = events;
+        this.uploads = uploads;
+        this.tx = new TransactionTemplate(transactionManager);
     }
 
+    /**
+     * 이전: 메서드 전체가 하나의 트랜잭션이라 저장소 업로드(최대 20초) 동안 DB 연결과 약속 행 잠금을 잡았다.
+     * 이제 예약(짧은 트랜잭션) → 업로드(트랜잭션 밖) → 확정(짧은 트랜잭션)으로 나눈다.
+     */
     @Operation(summary = "사진 제출")
     @PostMapping(consumes = "multipart/form-data")
-    @Transactional
     public PhotoAttemptResponse submit(
             @PathVariable UUID promiseId,
             @RequestHeader("Authorization") String authorization,
@@ -81,6 +88,46 @@ public class PhotoSubmissionController {
         }
 
         Instant now = clock.instant();
+        byte[] content = readPhoto(photo);
+        String contentType = photo.getContentType() == null ? "application/octet-stream" : photo.getContentType();
+        String fingerprint = PhotoSubmissionFingerprint.sha256(content, contentType, toolType);
+        String photoHash = sha256(content);
+
+        Reservation reserved = tx.execute(status -> reserve(promiseId, participantId, clientRequestId, toolType,
+                contentType, content.length, fingerprint, photoHash, now));
+        if (!reserved.uploadRequired()) return reserved.response();
+
+        try {
+            photoObjectWriter.write(reserved.storageKey(), contentType, content);
+        } catch (RuntimeException exception) {
+            abandon(reserved, promiseId);
+            throw error(HttpStatus.SERVICE_UNAVAILABLE, "PHOTO_STORAGE_UNAVAILABLE");
+        }
+        boolean confirmed;
+        try {
+            confirmed = uploads.confirm(reserved.response().attemptId(), promiseId,
+                    new PhotoObjectReader.PhotoObject(contentType, content), clock.instant());
+        } catch (RuntimeException exception) {
+            abandon(reserved, promiseId);
+            throw exception;
+        }
+        if (!confirmed) {
+            abandon(reserved, promiseId);
+            throw error(HttpStatus.CONFLICT, "PROMISE_NOT_ACTIVE");
+        }
+        return reserved.response();
+    }
+
+    /** 정리에 실패해도 예약 만료 후 정리 작업이 다시 처리하므로 원래 오류를 그대로 응답한다. */
+    private void abandon(Reservation reserved, UUID promiseId) {
+        try {
+            uploads.abandon(reserved.response().attemptId(), promiseId, reserved.assetId(), reserved.storageKey(),
+                    clock.instant());
+        } catch (RuntimeException ignored) { }
+    }
+
+    private Reservation reserve(UUID promiseId, UUID participantId, UUID clientRequestId, String toolType,
+                                String contentType, int byteSize, String fingerprint, String photoHash, Instant now) {
         PromiseRow promise = jdbc.query("""
                 select p.scheduled_at, p.scheduled_date_kst, p.lifecycle_status, s.intervention_ends_at
                   from promise p
@@ -107,15 +154,6 @@ public class PhotoSubmissionController {
             throw error(HttpStatus.CONFLICT, "PHOTO_WINDOW_CLOSED");
         }
 
-        byte[] content;
-        try {
-            content = photo.getBytes();
-        } catch (java.io.IOException e) {
-            throw error(HttpStatus.BAD_REQUEST, "PHOTO_READ_FAILED");
-        }
-        String contentType = photo.getContentType() == null ? "application/octet-stream" : photo.getContentType();
-        String fingerprint = PhotoSubmissionFingerprint.sha256(content, contentType, toolType);
-        String photoHash = sha256(content);
         boolean usedOnAnotherDay = jdbc.queryForObject("""
                 select exists(
                     select 1
@@ -132,78 +170,55 @@ public class PhotoSubmissionController {
         }
 
         ExistingAttempt existing = jdbc.query("""
-                select id, request_fingerprint, processing_status, request_received_at
+                select id, request_fingerprint, processing_status, request_received_at, upload_lease_until
                   from auth_attempt
                  where promise_id = ? and client_request_id = ?
                 """, rs -> rs.next() ? new ExistingAttempt(
                         rs.getObject("id", UUID.class), rs.getString("request_fingerprint"),
-                        rs.getString("processing_status"), rs.getTimestamp("request_received_at").toInstant()) : null,
+                        rs.getString("processing_status"), rs.getTimestamp("request_received_at").toInstant(),
+                        rs.getTimestamp("upload_lease_until") != null) : null,
                 promiseId, clientRequestId);
         if (existing != null) {
             if (!existing.requestFingerprint().equals(fingerprint)) {
                 throw error(HttpStatus.CONFLICT, "PHOTO_REQUEST_KEY_REUSED");
             }
-            ensureRecoveryJob(existing.id(), promiseId, now, null);
-            return new PhotoAttemptResponse(existing.id(), promiseId, existing.processingStatus(),
-                    existing.requestReceivedAt());
+            // 이전: 같은 요청이 겹치면 약속 행 잠금에서 앞 요청의 업로드를 기다렸다. 이제는 기다리지 않고 처리 중으로 알린다.
+            if (existing.uploading()) throw error(HttpStatus.CONFLICT, "PHOTO_EVALUATION_IN_PROGRESS");
+            uploads.enqueue(existing.id(), promiseId, null, now);
+            return Reservation.done(new PhotoAttemptResponse(existing.id(), promiseId, existing.processingStatus(),
+                    existing.requestReceivedAt()));
         }
 
         UUID assetId = UUID.randomUUID();
         String storageKey = UUID.randomUUID().toString();
-        if (photoObjectWriter != null) {
-            try {
-                photoObjectWriter.write(storageKey, contentType, content);
-            } catch (RuntimeException exception) {
-                throw error(HttpStatus.SERVICE_UNAVAILABLE, "PHOTO_STORAGE_UNAVAILABLE");
-            }
-        }
         jdbc.update("""
                 insert into photo_asset(id, storage_key, content_type, byte_size, sha256_hash, received_at)
                 values (?, ?, ?, ?, ?, ?)
-                """, assetId, storageKey, contentType, content.length, photoHash, timestamp(now));
+                """, assetId, storageKey, contentType, byteSize, photoHash, timestamp(now));
         jdbc.update("update photo_asset set delete_due_at = ? where id = ?",
                 timestamp(PhotoRetentionWorker.deleteDueAt(promise.interventionEndsAt())), assetId);
-        int insertedCount = jdbc.update("""
+        UUID attemptId = UUID.randomUUID();
+        boolean uploadRequired = photoObjectWriter != null;
+        // 같은 요청 키는 위에서 약속 행을 잠근 채 확인했으므로 여기서 겹치지 않는다(겹치면 유니크 제약으로 409).
+        jdbc.update("""
                 insert into auth_attempt(id, promise_id, client_request_id, request_fingerprint, tool_type,
-                                         processing_status, request_received_at, valid_received_at, photo_asset_id)
-                values (?, ?, ?, ?, ?, 'Evaluating', ?, ?, ?)
-                on conflict (promise_id, client_request_id) do nothing
-                """, UUID.randomUUID(), promiseId, clientRequestId, fingerprint, toolType, timestamp(now), timestamp(now), assetId);
-
-        ExistingAttempt inserted = jdbc.query("""
-                select id, request_fingerprint, processing_status, request_received_at
-                  from auth_attempt
-                 where promise_id = ? and client_request_id = ?
-                """, rs -> rs.next() ? new ExistingAttempt(
-                        rs.getObject("id", UUID.class), rs.getString("request_fingerprint"),
-                        rs.getString("processing_status"), rs.getTimestamp("request_received_at").toInstant()) : null,
-                promiseId, clientRequestId);
-        if (inserted == null || !inserted.requestFingerprint().equals(fingerprint)) {
-            throw error(HttpStatus.CONFLICT, "PHOTO_REQUEST_KEY_REUSED");
-        }
-        if (insertedCount == 0) {
-            jdbc.update("delete from photo_asset where id = ?", assetId);
-            if (photoObjectWriter != null) {
-                try { photoObjectWriter.delete(storageKey); } catch (RuntimeException ignored) { }
-            }
-        }
-        // 이 요청이 새 attempt를 만든 경우에만 방금 올린 사진을 넘긴다. 동시 요청에 밀렸다면(0행) 다른 요청의 attempt다.
-        PhotoObjectReader.PhotoObject uploaded = insertedCount == 1 && photoObjectWriter != null
-                ? new PhotoObjectReader.PhotoObject(contentType, content) : null;
-        ensureRecoveryJob(inserted.id(), promiseId, now, uploaded);
-        return new PhotoAttemptResponse(inserted.id(), promiseId, inserted.processingStatus(), inserted.requestReceivedAt());
+                                         processing_status, request_received_at, valid_received_at, photo_asset_id,
+                                         upload_lease_until)
+                values (?, ?, ?, ?, ?, 'Evaluating', ?, ?, ?, ?)
+                """, attemptId, promiseId, clientRequestId, fingerprint, toolType, timestamp(now), timestamp(now), assetId,
+                uploadRequired ? timestamp(now.plus(PhotoUploadReservationService.UPLOAD_LEASE)) : null);
+        PhotoAttemptResponse response = new PhotoAttemptResponse(attemptId, promiseId, "Evaluating", now);
+        if (uploadRequired) return new Reservation(response, assetId, storageKey);
+        uploads.enqueue(attemptId, promiseId, null, now);
+        return Reservation.done(response);
     }
 
-    private void ensureRecoveryJob(UUID attemptId, UUID promiseId, Instant now, PhotoObjectReader.PhotoObject uploaded) {
-        jdbc.update("""
-                insert into photo_evaluation_job(auth_attempt_id, promise_id, lifecycle_status, next_attempt_at)
-                select id, promise_id, 'READY', ?
-                  from auth_attempt
-                 where id = ? and promise_id = ? and processing_status = 'Evaluating'
-                on conflict (auth_attempt_id) do nothing
-                """, timestamp(now), attemptId, promiseId);
-        // 커밋 후에만 전달된다(롤백되면 판정을 시작하지 않음). 이미 처리 중·완료된 작업이면 받는 쪽이 아무것도 하지 않는다.
-        events.publishEvent(new PhotoEvaluationRequested(attemptId, uploaded));
+    private static byte[] readPhoto(MultipartFile photo) {
+        try {
+            return photo.getBytes();
+        } catch (java.io.IOException e) {
+            throw error(HttpStatus.BAD_REQUEST, "PHOTO_READ_FAILED");
+        }
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)
@@ -237,5 +252,11 @@ public class PhotoSubmissionController {
 
     public record ErrorResponse(String code) { }
     private record PromiseRow(Instant scheduledAt, LocalDate scheduledDateKst, String lifecycleStatus, Instant interventionEndsAt) { }
-    private record ExistingAttempt(UUID id, String requestFingerprint, String processingStatus, Instant requestReceivedAt) { }
+    private record ExistingAttempt(UUID id, String requestFingerprint, String processingStatus, Instant requestReceivedAt,
+                                   boolean uploading) { }
+    /** assetId가 null이면 업로드가 필요 없는 응답이다. */
+    private record Reservation(PhotoAttemptResponse response, UUID assetId, String storageKey) {
+        static Reservation done(PhotoAttemptResponse response) { return new Reservation(response, null, null); }
+        boolean uploadRequired() { return assetId != null; }
+    }
 }
