@@ -398,6 +398,9 @@ class BackendAcceptanceChecklistIntegrationTests {
     private Participant participant() {
         String suffix = UUID.randomUUID().toString();
         Instant now = clock.instant();
+        // 사진 제출·판정 결과 API는 실제 시각을 쓴다. 이전에는 종료일을 BASE 기준으로만 정해 그 날짜가 지나면 실패했다.
+        Instant realNow = Instant.now();
+        Instant fixtureBase = realNow.isAfter(BASE) ? realNow : BASE;
         UUID studyId = UUID.randomUUID();
         UUID participantId = UUID.randomUUID();
         UUID deviceId = UUID.randomUUID();
@@ -405,7 +408,7 @@ class BackendAcceptanceChecklistIntegrationTests {
         UUID policyId = UUID.randomUUID();
         String token = SessionToken.generate(new SecureRandom());
         jdbc.update("insert into study_period(id, code, intervention_ends_at) values (?, ?, ?)",
-                studyId, "acceptance-" + suffix, ts(BASE.plus(Duration.ofDays(10))));
+                studyId, "acceptance-" + suffix, ts(fixtureBase.plus(Duration.ofDays(10))));
         jdbc.update("insert into policy_version(id, version, effective_from) values (?, ?, ?)",
                 policyId, "acceptance-" + suffix, ts(BASE.minus(Duration.ofDays(1))));
         jdbc.update("insert into participant(id, study_period_id, public_code, lifecycle_status, enrolled_at) values (?, ?, ?, 'Active', ?)",
@@ -414,7 +417,7 @@ class BackendAcceptanceChecklistIntegrationTests {
                 deviceId, participantId, "acceptance-device-" + suffix, ts(now), ts(now));
         jdbc.update("insert into participant_session(id, participant_id, participant_device_id, session_token_hash, lifecycle_status, issued_at, last_seen_at, expires_at) values (?, ?, ?, ?, 'Active', ?, ?, ?)",
                 sessionId, participantId, deviceId, secretHasher.hash(token), ts(BASE.minus(Duration.ofDays(1))), ts(now),
-                ts(BASE.plus(Duration.ofDays(30))));
+                ts(fixtureBase.plus(Duration.ofDays(30))));
         return new Participant(participantId, policyId, sessionId, "Bearer " + token);
     }
 
