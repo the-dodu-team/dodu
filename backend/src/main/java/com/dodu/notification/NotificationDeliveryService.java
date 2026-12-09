@@ -67,8 +67,9 @@ public class NotificationDeliveryService {
         int created = 0;
         for (PromiseRow promise : promises) {
             if (!isNewInterventionAllowed(now, promise.interventionEndsAt())) continue;
+            // 업로드 중(upload_lease_until)은 접수가 끝나지 않은 상태라 이전처럼 판정 중으로 보지 않는다.
             boolean evaluating = jdbc.queryForObject(
-                    "select exists(select 1 from auth_attempt where promise_id = ? and processing_status = 'Evaluating')",
+                    "select exists(select 1 from auth_attempt where promise_id = ? and processing_status = 'Evaluating' and upload_lease_until is null)",
                     Boolean.class, promise.promiseId());
             for (NotificationSchedulePolicy.DueNotification due : policy.due(
                     promise.scheduledAt(), promise.scheduleVersion(), now)) {
@@ -277,7 +278,7 @@ public class NotificationDeliveryService {
         if (s.authWindowEndsAt() == null || !now.isBefore(s.authWindowEndsAt())) return "AUTH_WINDOW_ENDED";
         if (push.type() != NotificationSchedulePolicy.NotificationType.START
                 && Boolean.TRUE.equals(jdbc.queryForObject(
-                "select exists(select 1 from auth_attempt where promise_id = ? and processing_status = 'Evaluating')",
+                "select exists(select 1 from auth_attempt where promise_id = ? and processing_status = 'Evaluating' and upload_lease_until is null)",
                 Boolean.class, push.promiseId()))) {
             return "EVALUATING";
         }

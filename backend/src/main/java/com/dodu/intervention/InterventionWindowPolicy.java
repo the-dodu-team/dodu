@@ -59,9 +59,14 @@ public final class InterventionWindowPolicy {
      * The scheduled instant is inclusive and the T+30 instant is exclusive.
      */
     public PhotoSubmissionDecision validateNewPhotoSubmission(Instant scheduledAt) {
-        Objects.requireNonNull(scheduledAt, "scheduledAt must not be null");
+        return validateNewPhotoSubmission(scheduledAt, clock.instant());
+    }
 
-        Instant serverReceivedAt = clock.instant();
+    /** Uses a receive instant captured earlier, so time spent waiting afterwards does not move the deadline. */
+    public PhotoSubmissionDecision validateNewPhotoSubmission(Instant scheduledAt, Instant serverReceivedAt) {
+        Objects.requireNonNull(scheduledAt, "scheduledAt must not be null");
+        Objects.requireNonNull(serverReceivedAt, "serverReceivedAt must not be null");
+
         if (serverReceivedAt.isBefore(scheduledAt)) {
             return PhotoSubmissionDecision.BEFORE_START;
         }
